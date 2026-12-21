@@ -26,20 +26,61 @@ export function isGenerativeLanguageRequest(input: RequestInfo): input is string
   return toRequestUrlString(input).includes("generativelanguage.googleapis.com");
 }
 
-export function parseGenerativeLanguageRequest(input: RequestInfo):
-  | { requestedModel: string; effectiveModel: string; action: string }
+export function parseGenerativeLanguageRequest(
+  input: RequestInfo,
+  body?: unknown,
+  fallbackModel?: string,
+):
+  | { requestedModel: string; effectiveModel: string; action: string; isInteractions?: boolean }
   | undefined {
-  const match = toRequestUrlString(input).match(/\/models\/([^:]+):(\w+)/);
-  if (!match) {
-    return undefined;
+  const url = toRequestUrlString(input);
+  const match = url.match(/\/models\/([^:]+):(\w+)/);
+  if (match) {
+    const [, requestedModel = "", action = ""] = match;
+    return {
+      requestedModel,
+      effectiveModel: REQUEST_MODEL_FALLBACKS[requestedModel] ?? requestedModel,
+      action,
+      isInteractions: false,
+    };
   }
 
-  const [, requestedModel = "", action = ""] = match;
-  return {
-    requestedModel,
-    effectiveModel: REQUEST_MODEL_FALLBACKS[requestedModel] ?? requestedModel,
-    action,
-  };
+  if (url.includes("/interactions")) {
+    let model = fallbackModel;
+    if (!model && typeof body === "string") {
+      try {
+        const parsed = JSON.parse(body);
+        if (typeof parsed?.model === "string") {
+          model = parsed.model;
+        }
+      } catch {
+        // ignore invalid JSON
+      }
+    } else if (!model && isRecord(body) && typeof body.model === "string") {
+      model = body.model;
+    }
+    if (model?.startsWith("models/")) {
+      model = model.slice(7);
+    }
+    const requestedModel = model || "gemini-3.8-flash";
+    let stream = true;
+    if (typeof body === "string") {
+      try {
+        const parsed = JSON.parse(body);
+        if (typeof parsed?.stream === "boolean") stream = parsed.stream;
+      } catch {}
+    } else if (isRecord(body) && typeof body.stream === "boolean") {
+      stream = body.stream;
+    }
+    return {
+      requestedModel,
+      effectiveModel: REQUEST_MODEL_FALLBACKS[requestedModel] ?? requestedModel,
+      action: stream ? "streamGenerateContent" : "generateContent",
+      isInteractions: true,
+    };
+  }
+
+  return undefined;
 }
 
 export function isRecord(value: unknown): value is Record<string, unknown> {

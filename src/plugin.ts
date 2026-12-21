@@ -118,7 +118,7 @@ export const GeminiCLIOAuthPlugin = async (
             }
 
             const configuredProjectId = await resolveLatestConfiguredProjectId(provider);
-            const requestTarget = parseGenerativeLanguageRequest(input);
+            const requestTarget = parseGenerativeLanguageRequest(input, init?.body);
             const requestUserAgentModel = requestTarget?.effectiveModel;
             if (requestUserAgentModel) {
               latestGeminiUserAgentModel = requestUserAgentModel;
@@ -168,6 +168,7 @@ export const GeminiCLIOAuthPlugin = async (
               transformed.streaming,
               debugContext,
               transformed.requestedModel,
+              transformed.isInteractions,
             );
           },
         };
