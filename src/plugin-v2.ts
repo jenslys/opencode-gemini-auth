@@ -22,7 +22,10 @@ const noPersistClient = {
 } satisfies PluginClient;
 
 export async function setupV2(ctx: V2Context): Promise<void> {
-  const requests = new WeakMap<Request, { streaming: boolean; requestedModel?: string }>();
+  const requests = new WeakMap<
+    Request,
+    { streaming: boolean; requestedModel?: string; isInteractions?: boolean }
+  >();
   const getConfiguredProjectId = () => resolveV2ConfiguredProjectId(ctx);
   const authorize = createOAuthAuthorizeMethod({ getConfiguredProjectId });
 
@@ -91,11 +94,14 @@ export async function setupV2(ctx: V2Context): Promise<void> {
       { method: original.method, headers: original.headers, body, signal: original.signal },
       credential.access,
       project.effectiveProjectId,
+      undefined,
+      event.model.id,
     );
     const request = new Request(transformed.request, transformed.init);
     requests.set(request, {
       streaming: transformed.streaming,
       requestedModel: transformed.requestedModel,
+      isInteractions: transformed.isInteractions,
     });
     event.request = request;
   }, { providerID: GEMINI_PROVIDER_ID });
@@ -108,6 +114,7 @@ export async function setupV2(ctx: V2Context): Promise<void> {
       request.streaming,
       null,
       request.requestedModel,
+      request.isInteractions,
     );
   }, { providerID: GEMINI_PROVIDER_ID });
 }

@@ -6,7 +6,14 @@ import {
   rewriteGeminiPreviewAccessError,
   type GeminiApiBody,
 } from "../request-helpers";
-import { injectResponseIdFromTrace } from "./shared";
+import {
+  convertChunkToInteractionEvents,
+  convertGenerateContentResponseToInteraction,
+  createInteractionsStreamState,
+  finishInteractionStream,
+  type InteractionsStreamState,
+} from "./interactions";
+import { injectResponseIdFromTrace, isRecord } from "./shared";
 
 /**
  * Normalizes Gemini responses, preserving request metadata and usage counters.
@@ -16,6 +23,7 @@ export async function transformGeminiResponse(
   streaming: boolean,
   debugContext?: GeminiDebugContext | null,
   requestedModel?: string,
+  isInteractions?: boolean,
 ): Promise<Response> {
   const contentType = response.headers.get("content-type") ?? "";
   const isJsonResponse = contentType.includes("application/json");
@@ -33,11 +41,17 @@ export async function transformGeminiResponse(
 
     if (streaming && response.ok && isEventStreamResponse && response.body) {
       logGeminiDebugResponse(debugContext, response, {
-        note: "Streaming SSE payload (body omitted)",
+        note: isInteractions
+          ? "Streaming Interactions SSE payload (body omitted)"
+          : "Streaming SSE payload (body omitted)",
         headersOverride: headers,
       });
 
-      return new Response(transformStreamingPayloadStream(response.body), {
+      const bodyStream = isInteractions
+        ? transformStreamingInteractionsStream(response.body, requestedModel)
+        : transformStreamingPayloadStream(response.body);
+
+      return new Response(bodyStream, {
         status: response.status,
         statusText: response.statusText,
         headers,
@@ -79,6 +93,15 @@ export async function transformGeminiResponse(
 
     if (!parsed) {
       return new Response(text, init);
+    }
+
+    if (isInteractions && response.ok && effectiveBody && typeof effectiveBody === "object") {
+      const unwrapped =
+        "response" in effectiveBody && isRecord((effectiveBody as { response: unknown }).response)
+          ? ((effectiveBody as { response: Record<string, unknown> }).response)
+          : (effectiveBody as Record<string, unknown>);
+      const interactionResponse = convertGenerateContentResponseToInteraction(unwrapped, requestedModel);
+      return new Response(JSON.stringify(interactionResponse), init);
     }
 
     if (effectiveBody && typeof effectiveBody === "object" && "response" in effectiveBody) {
@@ -188,4 +211,88 @@ function transformStreamingLine(line: string): string {
     return line;
   }
   return line;
+}
+
+function transformStreamingInteractionsStream(
+  stream: ReadableStream<Uint8Array>,
+  requestedModel?: string,
+): ReadableStream<Uint8Array> {
+  const decoder = new TextDecoder();
+  const encoder = new TextEncoder();
+  const state = createInteractionsStreamState();
+  let buffer = "";
+  let reader: ReadableStreamDefaultReader<Uint8Array> | null = null;
+
+  return new ReadableStream<Uint8Array>({
+    start(controller) {
+      reader = stream.getReader();
+      const pump = (): void => {
+        reader!
+          .read()
+          .then(({ done, value }) => {
+            if (done) {
+              buffer += decoder.decode();
+              if (buffer.length > 0) {
+                const transformed = transformInteractionsStreamingLine(buffer, state, requestedModel);
+                if (transformed) {
+                  controller.enqueue(encoder.encode(transformed));
+                }
+              }
+              const terminal = finishInteractionStream(state);
+              if (terminal) {
+                controller.enqueue(encoder.encode(terminal));
+              }
+              controller.close();
+              return;
+            }
+
+            buffer += decoder.decode(value, { stream: true });
+            let newlineIndex = buffer.indexOf("\n");
+            while (newlineIndex !== -1) {
+              const line = buffer.slice(0, newlineIndex);
+              buffer = buffer.slice(newlineIndex + 1);
+              const hasCr = line.endsWith("\r");
+              const rawLine = hasCr ? line.slice(0, -1) : line;
+              const transformed = transformInteractionsStreamingLine(rawLine, state, requestedModel);
+              if (transformed) {
+                controller.enqueue(encoder.encode(transformed));
+              }
+              newlineIndex = buffer.indexOf("\n");
+            }
+            pump();
+          })
+          .catch((error) => {
+            controller.error(error);
+          });
+      };
+      pump();
+    },
+    cancel(reason) {
+      if (reader) {
+        reader.cancel(reason).catch(() => {});
+      }
+    },
+  });
+}
+
+function transformInteractionsStreamingLine(
+  line: string,
+  state: InteractionsStreamState,
+  requestedModel?: string,
+): string {
+  if (!line.startsWith("data:")) {
+    return "";
+  }
+  const json = line.slice(5).trim();
+  if (!json || json === "[DONE]") {
+    return "";
+  }
+
+  try {
+    const parsed = JSON.parse(json) as Record<string, unknown>;
+    const target = isRecord(parsed.response) ? (parsed.response as Record<string, unknown>) : parsed;
+    return convertChunkToInteractionEvents(target, state, requestedModel);
+  } catch {
+    return "";
+  }
 }

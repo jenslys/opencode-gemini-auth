@@ -233,4 +233,71 @@ describe("request helpers", () => {
       includeThoughts: true,
     });
   });
+
+  it("normalizes snake_case generation_config with thinking_level and thinking_summaries", () => {
+    const input =
+      "https://generativelanguage.googleapis.com/v1beta/models/gemini-3-flash-preview:generateContent";
+    const init: RequestInit = {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({
+        contents: [{ role: "user", parts: [{ text: "hi" }] }],
+        generation_config: {
+          thinking_level: "high",
+          thinking_summaries: "auto",
+          max_output_tokens: 2048,
+        },
+      }),
+    };
+
+    const result = prepareGeminiRequest(input, init, "token-123", "project-456");
+    const parsed = JSON.parse(result.init.body as string) as Record<string, unknown>;
+    const request = parsed.request as Record<string, unknown>;
+
+    expect(request.generation_config).toBeUndefined();
+    const generationConfig = request.generationConfig as Record<string, unknown>;
+    expect(generationConfig.maxOutputTokens).toBe(2048);
+    expect(generationConfig.thinkingConfig).toEqual({
+      thinkingLevel: "high",
+      includeThoughts: true,
+    });
+    expect(generationConfig.thinking_level).toBeUndefined();
+    expect(generationConfig.thinking_summaries).toBeUndefined();
+    expect(generationConfig.thinkingLevel).toBeUndefined();
+    expect(generationConfig.thinkingSummaries).toBeUndefined();
+  });
+
+  it("cleans up top-level thinkingLevel and thinkingSummaries from generationConfig", () => {
+    const input =
+      "https://generativelanguage.googleapis.com/v1beta/models/gemini-3-flash-preview:generateContent";
+    const init: RequestInit = {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({
+        contents: [{ role: "user", parts: [{ text: "hi" }] }],
+        generationConfig: {
+          thinkingLevel: "high",
+          thinkingSummaries: "auto",
+          maxOutputTokens: 4096,
+        },
+      }),
+    };
+
+    const result = prepareGeminiRequest(input, init, "token-123", "project-456");
+    const parsed = JSON.parse(result.init.body as string) as Record<string, unknown>;
+    const request = parsed.request as Record<string, unknown>;
+
+    const generationConfig = request.generationConfig as Record<string, unknown>;
+    expect(generationConfig.maxOutputTokens).toBe(4096);
+    expect(generationConfig.thinkingConfig).toEqual({
+      thinkingLevel: "high",
+      includeThoughts: true,
+    });
+    expect(generationConfig.thinkingLevel).toBeUndefined();
+    expect(generationConfig.thinkingSummaries).toBeUndefined();
+  });
 });

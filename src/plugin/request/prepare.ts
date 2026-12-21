@@ -5,8 +5,9 @@ import { createGeminiActivityRequestId } from "../activity-request-id";
 import { normalizeThinkingConfig } from "../request-helpers";
 import { buildGeminiCliUserAgent } from "../user-agent";
 import { normalizeRequestPayloadIdentifiers, normalizeWrappedIdentifiers } from "./identifiers";
+import { convertInteractionsBodyToGenerateContentBody, isInteractionsPayload } from "./interactions";
 import { addThoughtSignaturesToFunctionCalls, transformOpenAIToolCalls } from "./openai";
-import { isGenerativeLanguageRequest, parseGenerativeLanguageRequest } from "./shared";
+import { isGenerativeLanguageRequest, parseGenerativeLanguageRequest, toRequestUrlString } from "./shared";
 
 const STREAM_ACTION = "streamGenerateContent";
 
@@ -24,11 +25,13 @@ export function prepareGeminiRequest(
   accessToken: string,
   projectId: string,
   thinkingConfigDefaults?: ThinkingConfigDefaults,
+  fallbackModel?: string,
 ): {
   request: RequestInfo;
   init: RequestInit;
   streaming: boolean;
   requestedModel?: string;
+  isInteractions?: boolean;
 } {
   const baseInit: RequestInit = { ...init };
   const headers = new Headers(init?.headers ?? {});
@@ -45,7 +48,7 @@ export function prepareGeminiRequest(
   headers.delete("x-api-key");
   headers.delete("x-goog-api-key");
 
-  const requestTarget = parseGenerativeLanguageRequest(input);
+  const requestTarget = parseGenerativeLanguageRequest(input, baseInit.body, fallbackModel);
   if (!requestTarget) {
     return {
       request: input,
@@ -54,7 +57,7 @@ export function prepareGeminiRequest(
     };
   }
 
-  const { requestedModel: rawModel, effectiveModel, action: rawAction } = requestTarget;
+  const { requestedModel: rawModel, effectiveModel, action: rawAction, isInteractions } = requestTarget;
   const streaming = rawAction === STREAM_ACTION;
   const transformedUrl = `${GEMINI_CODE_ASSIST_ENDPOINT}/v1internal:${rawAction}${
     streaming ? "?alt=sse" : ""
@@ -96,6 +99,7 @@ export function prepareGeminiRequest(
     },
     streaming,
     requestedModel: rawModel,
+    isInteractions,
   };
 }
 
@@ -120,10 +124,13 @@ function transformRequestBody(
       return { body: JSON.stringify(wrappedBody), userPromptId };
     }
 
-    const requestPayload = { ...parsedBody };
+    const requestPayload = isInteractionsPayload(parsedBody)
+      ? convertInteractionsBodyToGenerateContentBody(parsedBody)
+      : { ...parsedBody };
+
     transformOpenAIToolCalls(requestPayload);
     addThoughtSignaturesToFunctionCalls(requestPayload);
-    normalizeThinking(
+    normalizeGenerationConfigAndThinking(
       requestPayload,
       resolveDefaultThinkingConfig(thinkingConfigDefaults, requestedModel, effectiveModel),
       thinkingConfigDefaults?.provider,
@@ -163,38 +170,139 @@ function resolveDefaultThinkingConfig(
   return thinkingConfigDefaults.models[requestedModel] ?? thinkingConfigDefaults.models[effectiveModel];
 }
 
-function normalizeThinking(
+function normalizeGenerationConfigAndThinking(
   requestPayload: Record<string, unknown>,
   modelThinkingConfig: unknown,
   providerThinkingConfig: unknown,
 ): void {
-  const rawGenerationConfig = requestPayload.generationConfig as Record<string, unknown> | undefined;
-  const hasRootThinkingConfig = Object.prototype.hasOwnProperty.call(requestPayload, "thinkingConfig");
-  const hasRequestThinkingConfig =
-    hasRootThinkingConfig ||
-    (!!rawGenerationConfig && Object.prototype.hasOwnProperty.call(rawGenerationConfig, "thinkingConfig"));
-  const sourceThinkingConfig = hasRootThinkingConfig
-    ? requestPayload.thinkingConfig
-    : hasRequestThinkingConfig
-    ? rawGenerationConfig?.thinkingConfig
-    : modelThinkingConfig ?? providerThinkingConfig;
-  const normalizedThinking = normalizeThinkingConfig(sourceThinkingConfig);
-  if (hasRootThinkingConfig) {
-    delete requestPayload.thinkingConfig;
+  // 1. Merge generation_config (snake_case) into generationConfig if present
+  let genConfig: Record<string, unknown> | undefined;
+  if (requestPayload.generationConfig && typeof requestPayload.generationConfig === "object") {
+    genConfig = { ...(requestPayload.generationConfig as Record<string, unknown>) };
   }
-  if (normalizedThinking) {
-    if (rawGenerationConfig) {
-      rawGenerationConfig.thinkingConfig = normalizedThinking;
-      requestPayload.generationConfig = rawGenerationConfig;
-    } else {
-      requestPayload.generationConfig = { thinkingConfig: normalizedThinking };
-    }
-    return;
+  if (requestPayload.generation_config && typeof requestPayload.generation_config === "object") {
+    genConfig = {
+      ...(genConfig ?? {}),
+      ...(requestPayload.generation_config as Record<string, unknown>),
+    };
+    delete requestPayload.generation_config;
   }
 
-  if (hasRequestThinkingConfig && rawGenerationConfig) {
-    delete rawGenerationConfig.thinkingConfig;
-    requestPayload.generationConfig = rawGenerationConfig;
+  // 2. Map snake_case fields inside genConfig to camelCase
+  if (genConfig) {
+    const fieldMapping: Record<string, string> = {
+      max_output_tokens: "maxOutputTokens",
+      top_p: "topP",
+      top_k: "topK",
+      candidate_count: "candidateCount",
+      stop_sequences: "stopSequences",
+      presence_penalty: "presencePenalty",
+      frequency_penalty: "frequencyPenalty",
+      response_mime_type: "responseMimeType",
+      response_schema: "responseSchema",
+      thinking_config: "thinkingConfig",
+    };
+
+    for (const [snakeKey, camelKey] of Object.entries(fieldMapping)) {
+      if (genConfig[snakeKey] !== undefined) {
+        if (genConfig[camelKey] === undefined) {
+          genConfig[camelKey] = genConfig[snakeKey];
+        }
+        delete genConfig[snakeKey];
+      }
+    }
+
+    delete genConfig.projectId;
+    delete genConfig.project_id;
+    delete genConfig.project;
+  }
+
+  // 3. Extract thinking configuration
+  const inferredIncludeThoughts =
+    (requestPayload.thinkingSummaries ??
+      requestPayload.thinking_summaries ??
+      genConfig?.thinkingSummaries ??
+      genConfig?.thinking_summaries) === "auto"
+      ? true
+      : (requestPayload.thinkingSummaries ??
+          requestPayload.thinking_summaries ??
+          genConfig?.thinkingSummaries ??
+          genConfig?.thinking_summaries) === "none"
+      ? false
+      : undefined;
+
+  const rootThinking =
+    requestPayload.thinkingConfig ??
+    requestPayload.thinking_config ??
+    (requestPayload.thinkingLevel !== undefined ||
+    requestPayload.thinking_level !== undefined ||
+    requestPayload.thinkingBudget !== undefined ||
+    requestPayload.thinking_budget !== undefined ||
+    requestPayload.includeThoughts !== undefined ||
+    requestPayload.include_thoughts !== undefined
+      ? {
+          thinkingLevel: requestPayload.thinkingLevel ?? requestPayload.thinking_level,
+          thinkingBudget: requestPayload.thinkingBudget ?? requestPayload.thinking_budget,
+          includeThoughts:
+            requestPayload.includeThoughts ?? requestPayload.include_thoughts ?? inferredIncludeThoughts,
+        }
+      : undefined);
+
+  const genConfigThinking = genConfig
+    ? genConfig.thinkingConfig ??
+      (genConfig.thinkingLevel !== undefined ||
+      genConfig.thinking_level !== undefined ||
+      genConfig.thinkingBudget !== undefined ||
+      genConfig.thinking_budget !== undefined ||
+      genConfig.includeThoughts !== undefined ||
+      genConfig.include_thoughts !== undefined
+        ? {
+            thinkingLevel: genConfig.thinkingLevel ?? genConfig.thinking_level,
+            thinkingBudget: genConfig.thinkingBudget ?? genConfig.thinking_budget,
+            includeThoughts:
+              genConfig.includeThoughts ?? genConfig.include_thoughts ?? inferredIncludeThoughts,
+          }
+        : undefined)
+    : undefined;
+
+  const sourceThinking = rootThinking ?? genConfigThinking ?? modelThinkingConfig ?? providerThinkingConfig;
+  const normalizedThinking = normalizeThinkingConfig(sourceThinking);
+
+  // Clean up all thinking-related and invalid fields from genConfig
+  if (genConfig) {
+    delete genConfig.thinkingLevel;
+    delete genConfig.thinking_level;
+    delete genConfig.thinkingBudget;
+    delete genConfig.thinking_budget;
+    delete genConfig.includeThoughts;
+    delete genConfig.include_thoughts;
+    delete genConfig.thinkingSummaries;
+    delete genConfig.thinking_summaries;
+  }
+
+  // Clean up all thinking-related fields from requestPayload root
+  delete requestPayload.thinkingConfig;
+  delete requestPayload.thinking_config;
+  delete requestPayload.thinkingLevel;
+  delete requestPayload.thinking_level;
+  delete requestPayload.thinkingBudget;
+  delete requestPayload.thinking_budget;
+  delete requestPayload.includeThoughts;
+  delete requestPayload.include_thoughts;
+  delete requestPayload.thinkingSummaries;
+  delete requestPayload.thinking_summaries;
+
+  if (normalizedThinking) {
+    genConfig = genConfig ?? {};
+    genConfig.thinkingConfig = normalizedThinking;
+  } else if (genConfig) {
+    delete genConfig.thinkingConfig;
+  }
+
+  if (genConfig && Object.keys(genConfig).length > 0) {
+    requestPayload.generationConfig = genConfig;
+  } else {
+    delete requestPayload.generationConfig;
   }
 }
 
